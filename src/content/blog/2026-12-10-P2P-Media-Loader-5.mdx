@@ -1,0 +1,137 @@
+---
+author: Andriy Lysnevych
+date: "2026-12-10"
+title: "P2P Media Loader 5: P2P Video for Every Player"
+slug: p2p-media-loader-5
+description: "P2P Media Loader 5 adds the dash.js and Video.js 8 engines, works with Video.js 10, plays MPEG-DASH on every engine that supports it, and makes sharing between viewers on different players more reliable. The core now reads HLS and DASH manifests itself, and fetches less from the origin."
+seoDescription: "P2P Media Loader 5 adds dash.js, Video.js 8 and 10, MPEG-DASH on every engine, one swarm across players and less origin traffic. What changed, how to upgrade."
+---
+
+[P2P Media Loader](/p2p-media-loader/overview) is our open-source JavaScript library for P2P video: viewers of the same HLS or MPEG-DASH stream share video segments with each other over WebRTC, so part of the video comes from other viewers instead of the CDN. Today we released **version 5**. It is the largest change to the library since its first version.
+
+The short version: P2P Media Loader 5 works with **more players**, plays **MPEG-DASH everywhere**, shares more reliably between viewers on **different players**, and takes **less traffic from the origin**.
+
+<ul class="key-facts">
+  <li>
+    <strong>4</strong> streaming engines, 2 of them new
+  </li>
+  <li>
+    <strong>Video.js 10</strong> through HLS.js and dash.js
+  </li>
+  <li>
+    <strong>HLS and DASH</strong> on every engine that plays them
+  </li>
+  <li>
+    <strong>Same segment IDs</strong> on every player, read from the manifest
+  </li>
+</ul>
+
+## Why we changed the core
+
+Up to version 4, each player integration told the core about the streams and segments. It read them from its player's internal objects: HLS.js described a stream in one way, Shaka Player in another. The core then built the identity of each segment, the key peers use to ask each other for it, from what the integration gave.
+
+This had two costs:
+
+- **Sharing between players was fragile.** Viewers on different players shared only when both integrations described each segment in the same way. When they did not, their viewers were in different swarms and never exchanged video.
+- **Each new player was a large project.** An integration had to reach deep into its player's internals, and a player update could break it.
+
+In version 5, **the core reads HLS playlists and MPEG-DASH manifests itself.** A player integration now does three things only: it gives the core each manifest the player fetches, it routes the player's segment requests through the core, and it reports how much video the player has buffered. The core takes each segment's identity from the manifest: the media sequence number in HLS, and the presentation time in DASH. Every player gets the same identity for the same segment, so viewers who watch the same quality of a stream are in one swarm, whatever their player.
+
+Because an integration is now so small, adding players became easy. That is how dash.js and Video.js 8 got their integrations in this release, and why Video.js 10 needs no integration of its own.
+
+## More engines, and MPEG-DASH everywhere
+
+| Engine           | HLS     | MPEG-DASH |
+| ---------------- | ------- | --------- |
+| HLS.js           | yes     | —         |
+| Shaka Player     | yes     | yes       |
+| dash.js          | —       | **new**   |
+| Video.js 8 (VHS) | **new** | **new**   |
+
+Each engine has its npm package: `p2p-media-loader-hlsjs`, `p2p-media-loader-shaka`, and the new `p2p-media-loader-dashjs` and `p2p-media-loader-videojs`.
+
+**Video.js 10** is a special case. Unlike Video.js 8, it has no streaming engine of its own: it plays HLS through HLS.js and MPEG-DASH through dash.js, and gives access to the instance it created. So our HLS.js and dash.js integrations work in Video.js 10 directly, with two calls and no extra package. The [API documentation](https://novage.github.io/p2p-media-loader/docs/v5.0/) shows how.
+
+Other players built on these engines work too. The documentation and the [demo](/p2p-media-loader/demo) show ArtPlayer, ReactPlayer, xgplayer, DPlayer, Clappr, MediaElement and OpenPlayerJS. For older browsers and Smart TVs there are also builds that load with a plain `<script>` tag.
+
+More kinds of MPEG-DASH streams now share over P2P:
+
+- **Multi-period streams**, such as a live channel with ad breaks.
+- **`SegmentBase` streams**, where the list of segments is inside the media file. The core reads it from the response the player already fetched.
+- **Live streams numbered from the clock.** The core synchronizes its clock with the stream's time server, as the players do, so peers can share the newest segment the moment it exists.
+
+## Less traffic from the origin
+
+The aim of P2P Media Loader is to make video delivery cheap. Version 5 changes how the library decides what to fetch from the origin.
+
+**One peer fetches each new live segment.** When a new segment appears in a live stream, the peers of a swarm agree, with no extra messages, on one peer that fetches it over HTTP. The others take it from that peer. Another peer fetches it over HTTP only if that peer is late enough to put playback at risk. Version 4 used a random timer here, and on one test it cost two peers about a tenth of their traffic in duplicate fetches.
+
+**Only the player's own request is urgent.** The library fetches a segment over HTTP at once only when the player asked for it and needs it soon. Everything else waits for peers first.
+
+**Live players have more to share.** On a live stream, every integration now places the player as far behind the live edge as the stream allows, by the same rule. This gives peers more segments to exchange before each viewer needs them. With Video.js 8 on a DASH stream of 2-second segments, two peers went from sharing nothing to sharing segments both ways.
+
+**VOD prefetch is shorter.** Version 4 prefetched up to 3,000 seconds of a video over HTTP. With that window, two peers on a 10.5-minute video took 104–119 segments from the origin within a minute, where the players alone fetched 30–64. A viewer who left early cost the origin more than playback without P2P. Version 5 prefetches 30 seconds over HTTP. With two peers on the same video, HLS.js took 45 segments from the origin against 64 without P2P, and dash.js 60 against 63.
+
+**Fewer WebRTC offers.** A peer now sends only as many connection offers as its swarm has other peers. On our default trackers, a peer alone for 150 seconds made 2 offers instead of 25, and two peers that joined together made 3 instead of 30. This also means less work for the trackers.
+
+## New for integrators
+
+- **Trackers can measure the P2P share of each stream.** Each peer now reports in its announces how many bytes it downloaded and uploaded in each swarm, in fields that were always 0 before. A tracker can calculate each stream's P2P and HTTP traffic from them, with no change to the protocol.
+- **`segmentFilter`** keeps chosen segments off P2P, for example personalized ads that a server inserts into a shared playlist.
+- **`swarmId` can be a function**, which names the swarm of each source.
+- **`streamIdBuilder`** sets the stream part of a swarm's name, for streams whose manifests list their qualities in a different order for different viewers.
+- **Smaller bundles.** An app includes only the HLS or the DASH parser it needs, and a bundler alias saves about 25 KB gzipped for DASH. The [README](https://github.com/Novage/p2p-media-loader#reduce-the-bundle-size) shows how.
+
+The basic integration stays short. With HLS.js:
+
+```typescript
+import Hls from "hls.js";
+import { HlsJsP2PEngine } from "p2p-media-loader-hlsjs";
+
+const HlsWithP2P = HlsJsP2PEngine.injectMixin(Hls);
+
+const hls = new HlsWithP2P({
+  p2p: {
+    core: {
+      // P2P options go here
+    },
+  },
+});
+
+hls.attachMedia(videoElement);
+hls.loadSource(streamUrl);
+```
+
+With dash.js, the engine binds to the player before it starts:
+
+```typescript
+import { MediaPlayer } from "dashjs";
+import { DashJsP2PEngine } from "p2p-media-loader-dashjs";
+
+const player = MediaPlayer().create();
+const engine = new DashJsP2PEngine({ core: {} });
+
+engine.bindPlayer(player); // before initialize()
+player.initialize(videoElement, streamUrl, true);
+```
+
+## How we tested it
+
+A change this large needs more than unit tests. For this release we wrote down the release tests: what is tested, how, and what counts as a pass. Each test runs in real browsers, with at least two viewers in one swarm: many kinds of streams, seeks, pauses, quality switches, origin failures and every player in the demo. An AI assistant runs the written test plan and reports what it finds. Our engineers decide on each fix.
+
+The library also has a new diagnostics mode. It records each connection, timer and player hook that the library opens and closes, so a test can see a leak or a call to a destroyed object at once. It is off by default and costs nothing in the prebuilt bundles.
+
+## Upgrading
+
+**Version 5 peers do not share with version 4 peers.** The peer protocol changed, so the two versions form separate swarms. Upgrade all viewers of a site in one step. During the change, every viewer still plays the video over HTTP.
+
+Some APIs also changed, mostly for custom integrations. The [migration guide](https://github.com/Novage/p2p-media-loader/blob/main/MIGRATION.md#v4--v5) lists each step, and the [changelog](https://github.com/Novage/p2p-media-loader/blob/main/CHANGELOG.md#500) lists every change.
+
+## Try it
+
+- **[Demo](/p2p-media-loader/demo):** open it in two browser tabs to watch P2P sharing start.
+- **[GitHub](https://github.com/Novage/p2p-media-loader):** the source code and the release notes.
+- **[API documentation](https://novage.github.io/p2p-media-loader/docs/v5.0/):** each player integration, with examples for npm and for a CDN.
+- **npm:** `p2p-media-loader-hlsjs`, `p2p-media-loader-shaka`, `p2p-media-loader-dashjs` and `p2p-media-loader-videojs`.
+
+If you want help adding P2P delivery to your video platform, or need a feature in the library, [contact us](mailto:contact@novage.com.ua).
